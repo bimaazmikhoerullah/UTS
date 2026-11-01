@@ -4,12 +4,12 @@ namespace App\Http\Controllers\Api;
 
 use App\Events\StokDisesuaikan;
 use App\Http\Controllers\Controller;
+use App\Http\Requests\StoreTransactionRequest;
 use App\Messaging\RabbitPublisher;
 use App\Models\Outbox;
 use App\Models\Product;
 use App\Models\SaleTransaction;
 use Illuminate\Http\JsonResponse;
-use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
@@ -17,7 +17,7 @@ use Symfony\Component\HttpFoundation\Response;
 
 class TransaksiController extends Controller
 {
-    public function index(Request $request): JsonResponse
+    public function index(\Illuminate\Http\Request $request): JsonResponse
     {
         $limit = max(1, min(100, (int) $request->query('limit', 20)));
 
@@ -50,21 +50,21 @@ class TransaksiController extends Controller
         return response()->json($transaction);
     }
 
-    public function createTransaction(Request $request): JsonResponse
+    public function createTransaction(StoreTransactionRequest $request): JsonResponse
     {
-        $validated = $request->validate([
-            'items' => 'required|array|min:1',
-            'items.*.sku' => 'required|string|exists:products,sku',
-            'items.*.quantity' => 'required|integer|min:1',
-        ]);
+        $items = $request->validated('items');
+        $paymentMethod = $request->input('payment_method');
+        $memberDiscount = filter_var($request->input('member_discount', false), FILTER_VALIDATE_BOOL);
+        $applyTax = filter_var($request->input('apply_tax', false), FILTER_VALIDATE_BOOL);
+        $cashReceived = (int) $request->input('cash_received', 0);
 
         try {
-            $result = DB::transaction(function () use ($validated) {
+            $result = DB::transaction(function () use ($items, $paymentMethod, $memberDiscount, $applyTax, $cashReceived) {
                 $transactionId = (string) Str::uuid();
-                $totalPrice = 0;
-                $items = [];
+                $subtotal = 0;
+                $resolvedItems = [];
 
-                foreach ($validated['items'] as $item) {
+                foreach ($items as $item) {
                     $product = Product::where('sku', $item['sku'])->lockForUpdate()->first();
                     $quantity = (int) $item['quantity'];
 
@@ -75,8 +75,8 @@ class TransaksiController extends Controller
                     $product->decrement('stock', $quantity);
                     $product->refresh();
 
-                    $totalPrice += (int) $product->harga * $quantity;
-                    $items[] = [
+                    $subtotal += (int) $product->harga * $quantity;
+                    $resolvedItems[] = [
                         'sku' => $product->sku,
                         'name' => $product->name,
                         'quantity' => $quantity,
@@ -109,20 +109,43 @@ class TransaksiController extends Controller
                     }
                 }
 
+                // Hitung diskon member (flat 10% dari subtotal).
+                $discount = $memberDiscount
+                    ? (int) floor($subtotal * StoreTransactionRequest::MEMBER_DISCOUNT_PERCENT / 100)
+                    : 0;
+
+                // Hitung PPN 11% dari (subtotal - diskon).
+                $taxBase = max(0, $subtotal - $discount);
+                $tax = $applyTax ? (int) floor($taxBase * StoreTransactionRequest::TAX_PERCENT / 100) : 0;
+
+                // Total akhir yang harus dibayar pembeli.
+                $totalPrice = $taxBase + $tax;
+
+                // Validasi uang tunai: harus >= total (kembalian tidak boleh negatif).
+                if ($paymentMethod === 'cash' && $cashReceived < $totalPrice) {
+                    throw new \Exception("UANG_TIDAK_CUKUP: diterima Rp{$cashReceived}, total Rp{$totalPrice}");
+                }
+
+                $change = $paymentMethod === 'cash' ? $cashReceived - $totalPrice : 0;
+
                 $transaction = SaleTransaction::create([
                     'transaction_id' => $transactionId,
                     'total_price' => $totalPrice,
-                    'items' => $items,
+                    'items' => $resolvedItems,
+                    'payment_method' => $paymentMethod,
+                    'payment_amount' => $totalPrice,
+                    'change_amount' => $change,
+                    'discount' => $discount,
+                    'tax_amount' => $tax,
                 ]);
 
                 return [
                     'transaction' => $transaction,
+                    'subtotal' => $subtotal,
                     'total_price' => $totalPrice,
-                    'items' => $items,
+                    'items' => $resolvedItems,
                 ];
             });
-
-            return response()->json($result, Response::HTTP_CREATED);
         } catch (\Exception $e) {
             if (str_starts_with($e->getMessage(), 'STOK_TIDAK_CUKUP')) {
                 return response()->json([
@@ -134,7 +157,19 @@ class TransaksiController extends Controller
                 ], Response::HTTP_CONFLICT, ['Content-Type' => 'application/problem+json']);
             }
 
+            if (str_starts_with($e->getMessage(), 'UANG_TIDAK_CUKUP')) {
+                return response()->json([
+                    'type' => 'about:blank',
+                    'title' => 'Unprocessable Entity',
+                    'status' => Response::HTTP_UNPROCESSABLE_ENTITY,
+                    'detail' => $e->getMessage(),
+                    'instance' => request()->fullUrl(),
+                ], Response::HTTP_UNPROCESSABLE_ENTITY, ['Content-Type' => 'application/problem+json']);
+            }
+
             throw $e;
         }
+
+        return response()->json($result, Response::HTTP_CREATED);
     }
 }

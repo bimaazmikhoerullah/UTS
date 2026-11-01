@@ -28,9 +28,9 @@ class NewRestApiFeatureTest extends TestCase
         $this->product('TEST-SALE', stock: 10, price: 1500);
 
         $response = $this->postJson('/api/v1/transaksi', [
-            'items' => [
-                ['sku' => 'TEST-SALE', 'quantity' => 4],
-            ],
+            'items' => [['sku' => 'TEST-SALE', 'quantity' => 4]],
+            'payment_method' => 'cash',
+            'cash_received' => 7000,
         ]);
 
         $response->assertStatus(201);
@@ -44,9 +44,9 @@ class NewRestApiFeatureTest extends TestCase
         $this->product('TEST-SALE-CONFLICT', stock: 2, price: 1000);
 
         $response = $this->postJson('/api/v1/transaksi', [
-            'items' => [
-                ['sku' => 'TEST-SALE-CONFLICT', 'quantity' => 5],
-            ],
+            'items' => [['sku' => 'TEST-SALE-CONFLICT', 'quantity' => 5]],
+            'payment_method' => 'cash',
+            'cash_received' => 10000,
         ]);
 
         $response->assertStatus(409);
@@ -56,7 +56,11 @@ class NewRestApiFeatureTest extends TestCase
     public function test_it_lists_transactions(): void
     {
         $this->product('TEST-LIST', stock: 5, price: 1000);
-        $this->postJson('/api/v1/transaksi', ['items' => [['sku' => 'TEST-LIST', 'quantity' => 1]]])->assertStatus(201);
+        $this->postJson('/api/v1/transaksi', [
+            'items' => [['sku' => 'TEST-LIST', 'quantity' => 1]],
+            'payment_method' => 'cash',
+            'cash_received' => 1000,
+        ])->assertStatus(201);
 
         $response = $this->getJson('/api/v1/transaksi');
 
@@ -66,7 +70,11 @@ class NewRestApiFeatureTest extends TestCase
     public function test_it_can_view_a_single_transaction(): void
     {
         $this->product('TEST-DETAIL', stock: 5, price: 2000);
-        $created = $this->postJson('/api/v1/transaksi', ['items' => [['sku' => 'TEST-DETAIL', 'quantity' => 2]]]);
+        $created = $this->postJson('/api/v1/transaksi', [
+            'items' => [['sku' => 'TEST-DETAIL', 'quantity' => 2]],
+            'payment_method' => 'cash',
+            'cash_received' => 5000,
+        ]);
         $transactionId = $created->json('transaction.transaction_id');
 
         $response = $this->getJson("/api/v1/transaksi/{$transactionId}");
@@ -80,6 +88,71 @@ class NewRestApiFeatureTest extends TestCase
         $response = $this->getJson('/api/v1/transaksi/00000000-0000-0000-0000-000000000000');
 
         $response->assertStatus(404)->assertHeader('Content-Type', 'application/problem+json');
+    }
+
+    public function test_cash_payment_requires_sufficient_amount(): void
+    {
+        $this->product('TEST-CASH', stock: 10, price: 2000);
+
+        $response = $this->postJson('/api/v1/transaksi', [
+            'items' => [['sku' => 'TEST-CASH', 'quantity' => 2]],
+            'payment_method' => 'cash',
+            'cash_received' => 3000,
+        ]);
+
+        $response->assertStatus(422);
+        $this->assertDatabaseCount('sales_transactions', 0);
+    }
+
+    public function test_member_discount_applies_ten_percent(): void
+    {
+        $this->product('TEST-MEMBER', stock: 10, price: 10000);
+
+        $response = $this->postJson('/api/v1/transaksi', [
+            'items' => [['sku' => 'TEST-MEMBER', 'quantity' => 1]],
+            'payment_method' => 'cash',
+            'member_discount' => true,
+            'cash_received' => 9000,
+        ]);
+
+        $response->assertStatus(201);
+        $transaction = SaleTransaction::first();
+        $this->assertSame(9000, $transaction->total_price);
+        $this->assertSame(1000, $transaction->discount);
+    }
+
+    public function test_tax_applies_eleven_percent_after_discount(): void
+    {
+        $this->product('TEST-TAX', stock: 10, price: 10000);
+
+        $response = $this->postJson('/api/v1/transaksi', [
+            'items' => [['sku' => 'TEST-TAX', 'quantity' => 1]],
+            'payment_method' => 'cash',
+            'member_discount' => true,
+            'apply_tax' => true,
+            'cash_received' => 10000,
+        ]);
+
+        $response->assertStatus(201);
+        $transaction = SaleTransaction::first();
+        // subtotal 10000 - discount 1000 = taxBase 9000; tax = floor(9000 * 11/100) = 990
+        $this->assertSame(9990, $transaction->total_price);
+        $this->assertSame(990, $transaction->tax_amount);
+    }
+
+    public function test_qris_payment_skips_cash_received_validation(): void
+    {
+        $this->product('TEST-QRIS', stock: 10, price: 1000);
+
+        $response = $this->postJson('/api/v1/transaksi', [
+            'items' => [['sku' => 'TEST-QRIS', 'quantity' => 1]],
+            'payment_method' => 'qris',
+        ]);
+
+        $response->assertStatus(201);
+        $transaction = SaleTransaction::first();
+        $this->assertSame('qris', $transaction->payment_method);
+        $this->assertSame(1000, $transaction->total_price);
     }
 
     public function test_stock_monitoring_reports_status_counts(): void
@@ -139,6 +212,8 @@ class NewRestApiFeatureTest extends TestCase
                 ['sku' => 'RPT-A', 'quantity' => 3],
                 ['sku' => 'RPT-B', 'quantity' => 2],
             ],
+            'payment_method' => 'cash',
+            'cash_received' => 8000,
         ])->assertStatus(201);
 
         $response = $this->getJson('/api/v1/reports/sales');

@@ -12,11 +12,20 @@ class SaleTransaction extends Model
         'transaction_id',
         'total_price',
         'items',
+        'payment_method',
+        'payment_amount',
+        'change_amount',
+        'discount',
+        'tax_amount',
     ];
 
     protected $casts = [
         'items' => 'array',
         'total_price' => 'integer',
+        'payment_amount' => 'integer',
+        'change_amount' => 'integer',
+        'discount' => 'integer',
+        'tax_amount' => 'integer',
         'created_at' => 'datetime',
         'updated_at' => 'datetime',
     ];

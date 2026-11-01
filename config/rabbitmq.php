@@ -3,10 +3,10 @@
 return [
     'host' => env('RABBITMQ_HOST', 'rabbitmq'),
     'port' => (int) env('RABBITMQ_PORT', 5672),
-    'user' => env('RABBITMQ_USER', 'toko'),
-    'password' => env('RABBITMQ_PASSWORD', 'rahasia'),
+    'user' => env('RABBITMQ_USER', 'guest'),
+    'password' => env('RABBITMQ_PASSWORD', 'guest'),
     'vhost' => env('RABBITMQ_VHOST', '/'),
 
     // Topic exchange tempat semua event Warung Kelontong Pak Hendy diterbitkan
-    'exchange' => 'toko.events',
+    'exchange' => env('RABBITMQ_EXCHANGE', 'inventory.events'),
 ];
