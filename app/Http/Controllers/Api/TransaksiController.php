@@ -9,7 +9,9 @@ use App\Messaging\RabbitPublisher;
 use App\Models\Outbox;
 use App\Models\Product;
 use App\Models\SaleTransaction;
+use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
@@ -17,19 +19,36 @@ use Symfony\Component\HttpFoundation\Response;
 
 class TransaksiController extends Controller
 {
-    public function index(\Illuminate\Http\Request $request): JsonResponse
+    public function index(Request $request): JsonResponse
     {
-        $limit = max(1, min(100, (int) $request->query('limit', 20)));
+        $validated = $request->validate([
+            'start_date' => 'nullable|date_format:Y-m-d',
+            'end_date' => 'nullable|date_format:Y-m-d|after_or_equal:start_date',
+            'payment_method' => 'nullable|in:cash,qris',
+            'limit' => 'nullable|integer|min:1|max:100',
+        ]);
 
-        $transactions = SaleTransaction::query()
-            ->latest('created_at')
-            ->limit($limit)
-            ->get();
+        $tz = config('app.timezone', 'UTC');
+
+        $limit = max(1, min(100, (int) ($validated['limit'] ?? 20)));
+
+        $query = SaleTransaction::query()
+            ->when($validated['start_date'] ?? null, fn ($q) => $q->where('created_at', '>=', Carbon::parse($validated['start_date'], $tz)->startOfDay()))
+            ->when($validated['end_date'] ?? null, fn ($q) => $q->where('created_at', '<=', Carbon::parse($validated['end_date'], $tz)->endOfDay()))
+            ->when($validated['payment_method'] ?? null, fn ($q) => $q->where('payment_method', $validated['payment_method']))
+            ->latest('created_at');
+
+        $transactions = $query->limit($limit)->get();
 
         return response()->json([
             'data' => $transactions,
             'total' => $transactions->count(),
             'limit' => $limit,
+            'filters' => [
+                'start_date' => $validated['start_date'] ?? null,
+                'end_date' => $validated['end_date'] ?? null,
+                'payment_method' => $validated['payment_method'] ?? null,
+            ],
         ]);
     }
 

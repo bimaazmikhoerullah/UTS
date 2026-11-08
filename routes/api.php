@@ -1,11 +1,12 @@
 <?php
 
-use Illuminate\Support\Facades\Route;
-use App\Http\Controllers\Api\ProdukController;
-use App\Http\Controllers\Api\PosController;
-use App\Http\Controllers\Api\TransaksiController;
+use App\Http\Controllers\Api\OrderIngestionController;
 use App\Http\Controllers\Api\PersediaanController;
+use App\Http\Controllers\Api\PosController;
+use App\Http\Controllers\Api\ProdukController;
 use App\Http\Controllers\Api\ReportController;
+use App\Http\Controllers\Api\TransaksiController;
+use Illuminate\Support\Facades\Route;
 
 Route::middleware(['api'])->group(function () {
     Route::get('/', function () {
@@ -107,35 +108,57 @@ Route::middleware(['api'])->group(function () {
         });
 
         Route::apiResource('produk', ProdukController::class)
-             ->only(['index', 'store', 'show']);
+            ->only(['index', 'store', 'show']);
 
         Route::post('produk/{sku}/penyesuaian-stok', [ProdukController::class, 'adjustStock'])
-             ->name('produk.adjustStock');
+            ->name('produk.adjustStock');
 
         Route::post('produk/{sku}', [ProdukController::class, 'adjustStock'])
-             ->name('produk.adjustStockDirect');
+            ->name('produk.adjustStockDirect');
+
+        // Kategori
+        Route::get('kategori', [ProdukController::class, 'categories'])
+            ->name('kategori.index');
+        Route::post('kategori', [ProdukController::class, 'storeCategory'])
+            ->name('kategori.store');
+
+        // Satuan
+        Route::get('satuan', [ProdukController::class, 'units'])
+            ->name('satuan.index');
+        Route::post('satuan', [ProdukController::class, 'storeUnit'])
+            ->name('satuan.store');
 
         Route::post('pos/transaksi', [PosController::class, 'processTransaction'])
-             ->name('pos.transaction');
+            ->name('pos.transaction');
 
         Route::get('transaksi', [TransaksiController::class, 'index'])
-             ->name('transaksi.index');
+            ->name('transaksi.index');
         Route::post('transaksi', [TransaksiController::class, 'createTransaction'])
-             ->name('transaksi.store');
+            ->name('transaksi.store');
         Route::get('transaksi/{transactionId}', [TransaksiController::class, 'show'])
-             ->name('transaksi.show');
+            ->name('transaksi.show');
 
         Route::get('persediaan/monitor', [PersediaanController::class, 'monitorStock'])
-             ->name('persediaan.monitor');
+            ->name('persediaan.monitor');
         Route::get('persediaan/reorder', [PersediaanController::class, 'listReorders'])
-             ->name('persediaan.reorder.index');
+            ->name('persediaan.reorder.index');
         Route::post('persediaan/reorder', [PersediaanController::class, 'createReorder'])
-             ->name('persediaan.reorder.store');
+            ->name('persediaan.reorder.store');
 
         Route::get('reports/sales', [ReportController::class, 'sales'])
-             ->name('reports.sales');
+            ->name('reports.sales');
         Route::get('reports/stock', [ReportController::class, 'stock'])
-             ->name('reports.stock');
+            ->name('reports.stock');
+        Route::get('reports/product-analytics', [ReportController::class, 'productAnalytics'])
+            ->name('reports.product-analytics');
+        Route::get('reports/inventory-analytics', [ReportController::class, 'inventoryAnalytics'])
+            ->name('reports.inventory-analytics');
+
+        // Order Ingestion - Endpoint untuk menerima transaksi pembelian (fault tolerance)
+        Route::post('orders', [OrderIngestionController::class, 'store'])
+            ->name('orders.store');
+        Route::get('orders/{transactionId}/status', [OrderIngestionController::class, 'showStatus'])
+            ->name('orders.status');
     });
 
     Route::fallback(function () {

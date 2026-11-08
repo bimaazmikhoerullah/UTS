@@ -5,146 +5,289 @@ namespace App\Http\Controllers\Api;
 use App\Events\StokDisesuaikan;
 use App\Http\Controllers\Controller;
 use App\Messaging\RabbitPublisher;
+use App\Models\Category;
 use App\Models\Outbox;
 use App\Models\Product;
-use Illuminate\Http\Request;
+use App\Models\Unit;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Symfony\Component\HttpFoundation\Response;
 
 class ProdukController extends Controller
 {
-    public function index(): JsonResponse
+    /**
+     * Daftar semua produk dengan filter dan pencarian.
+     */
+    public function index(Request $request): JsonResponse
     {
-        $products = Product::orderBy('name')->get();
-        return response()->json($products);
+        $validated = $request->validate([
+            'kategori' => 'nullable|string',
+            'cari' => 'nullable|string',
+            'per_page' => 'nullable|integer|min:1|max:100',
+        ]);
+
+        $query = Product::query()
+            ->with(['category', 'unit'])
+            ->when($validated['kategori'] ?? null, fn ($q) => $q->whereHas('category', fn ($c) => $c->where('slug', $validated['kategori'])))
+            ->when($validated['cari'] ?? null, fn ($q) => $q->where('name', 'like', "%{$validated['cari']}%")
+                ->orWhere('sku', 'like', "%{$validated['cari']}%")
+                ->orWhere('barcode', 'like', "%{$validated['cari']}%"))
+            ->latest();
+
+        $products = $query->get();
+
+        return response()->json($products->values());
     }
 
+    /**
+     * Detail satu produk berdasarkan SKU.
+     */
+    public function show(string $sku): JsonResponse
+    {
+        $product = Product::with(['category', 'unit'])->where('sku', $sku)->first();
+
+        if (! $product) {
+            return response()->json([
+                'type' => 'about:blank',
+                'title' => 'Product Not Found',
+                'status' => Response::HTTP_NOT_FOUND,
+                'detail' => "Produk dengan SKU {$sku} tidak ditemukan.",
+                'instance' => request()->fullUrl(),
+            ], Response::HTTP_NOT_FOUND, ['Content-Type' => 'application/problem+json']);
+        }
+
+        return response()->json([
+            'status' => 'sukses',
+            'data' => $product,
+        ]);
+    }
+
+    /**
+     * Tambah produk baru.
+     */
     public function store(Request $request): JsonResponse
     {
         $validated = $request->validate([
-            'sku'   => 'required|string|unique:products,sku',
-            'name'  => 'required|string',
+            'sku' => 'required|string|max:20|unique:products,sku',
+            'nama' => 'nullable|string|max:255',
+            'name' => 'required_without:nama|string|max:255',
+            'kategori_id' => 'nullable|exists:categories,id',
+            'unit_id' => 'nullable|exists:units,id',
+            'barcode' => 'nullable|string|max:50|unique:products,barcode',
+            'deskripsi' => 'nullable|string',
+            'description' => 'nullable|string',
             'harga' => 'required|integer|min:0',
+            'harga_grosir' => 'nullable|integer|min:0',
+            'min_qty_grosir' => 'nullable|integer|min:1',
             'stock' => 'required|integer|min:0',
-            'minimum_stock' => 'sometimes|integer|min:0',
+            'minimum_stock' => 'nullable|integer|min:0',
+            'cost' => 'nullable|integer|min:0',
         ]);
 
-        $validated['minimum_stock'] = $validated['minimum_stock'] ?? 5;
+        $product = DB::transaction(function () use ($validated) {
+            return Product::create([
+                'sku' => $validated['sku'],
+                'name' => $validated['nama'] ?? $validated['name'],
+                'category_id' => $validated['kategori_id'] ?? null,
+                'unit_id' => $validated['unit_id'] ?? null,
+                'barcode' => $validated['barcode'] ?? null,
+                'description' => $validated['deskripsi'] ?? $validated['description'] ?? null,
+                'harga' => (int) $validated['harga'],
+                'harga_grosir' => isset($validated['harga_grosir']) ? (int) ($validated['harga_grosir'] ?? 0) : null,
+                'min_qty_grosir' => $validated['min_qty_grosir'] ?? 10,
+                'stock' => (int) $validated['stock'],
+                'minimum_stock' => $validated['minimum_stock'] ?? 5,
+                'cost' => isset($validated['cost']) ? (int) ($validated['cost'] ?? 0) : null,
+            ]);
+        })->load(['category', 'unit']);
 
-        $product = Product::create($validated);
-
-        return response()->json($product, Response::HTTP_CREATED)
-                        ->header('Location', url("/api/v1/produk/{$product->sku}"));
+        return response()->json([
+            'status' => 'sukses',
+            'pesan' => 'Produk berhasil ditambahkan.',
+            'data' => $product,
+        ], Response::HTTP_CREATED, [
+            'Location' => url('/api/v1/produk/'.$product->sku),
+        ]);
     }
 
-    public function show(string $sku): JsonResponse
-    {
-        $product = Product::where('sku', $sku)->first();
-
-        if (!$product) {
-            return response()->json([
-                'type'     => 'about:blank',
-                'title'    => 'Product Not Found',
-                'status'   => Response::HTTP_NOT_FOUND,
-                'detail'   => "Product with SKU {$sku} not found.",
-                'instance' => request()->fullUrl(),
-            ], Response::HTTP_NOT_FOUND, ['Content-Type' => 'application/problem+json']);
-        }
-
-        return response()->json($product);
-    }
-
+    /**
+     * Sesuaikan stok produk.
+     * Menerima 'stok' (nilai absolut) atau 'quantity' (delta/penyesuaian).
+     */
     public function adjustStock(Request $request, string $sku): JsonResponse
     {
+        $validated = $request->validate([
+            'stok' => 'nullable|integer|min:0',
+            'quantity' => 'nullable|integer',
+            'perubahan' => 'nullable|integer',
+            'minimum_stock' => 'nullable|integer|min:0',
+            'alasan' => 'nullable|string|max:255',
+        ]);
+
+        if (! array_key_exists('stok', $validated) && ! array_key_exists('quantity', $validated) && ! array_key_exists('perubahan', $validated)) {
+            return response()->json([
+                'type' => 'about:blank',
+                'title' => 'Validation Error',
+                'status' => 422,
+                'detail' => 'Stok, quantity, atau perubahan harus diisi.',
+                'instance' => request()->fullUrl(),
+            ], 422, ['Content-Type' => 'application/problem+json']);
+        }
+
         $product = Product::where('sku', $sku)->first();
 
-        if (!$product) {
+        if (! $product) {
             return response()->json([
-                'type'     => 'about:blank',
-                'title'    => 'Product Not Found',
-                'status'   => Response::HTTP_NOT_FOUND,
-                'detail'   => "Product with SKU {$sku} not found.",
+                'type' => 'about:blank',
+                'title' => 'Product Not Found',
+                'status' => Response::HTTP_NOT_FOUND,
+                'detail' => "Produk dengan SKU {$sku} tidak ditemukan.",
                 'instance' => request()->fullUrl(),
             ], Response::HTTP_NOT_FOUND, ['Content-Type' => 'application/problem+json']);
         }
 
-        $validated = $request->validate([
-            'adjustment' => 'sometimes|integer',
-            'quantity'   => 'sometimes|integer',
-            'perubahan'  => 'sometimes|integer',
-            'alasan'     => 'sometimes|string',
-        ]);
+        $alasan = $validated['alasan'] ?? 'penyesuaian';
+        $adjustment = $validated['quantity'] ?? $validated['perubahan'] ?? null;
+        $newStock = $adjustment !== null
+            ? (int) $product->stock + (int) $adjustment
+            : (int) ($validated['stok'] ?? 0);
 
-        $perubahan = $validated['adjustment'] ?? $validated['perubahan'] ?? $validated['quantity'] ?? null;
+        if ($newStock < 0) {
+            $currentStock = (int) $product->stock;
 
-        if ($perubahan === null) {
             return response()->json([
-                'type'     => 'about:blank',
-                'title'    => 'Validation Error',
-                'status'   => Response::HTTP_UNPROCESSABLE_ENTITY,
-                'detail'   => 'Salah satu dari field "adjustment", "quantity", atau "perubahan" wajib diisi.',
+                'type' => 'about:blank',
+                'title' => 'Conflict',
+                'status' => Response::HTTP_CONFLICT,
+                'detail' => "Stok tidak cukup. Stok saat ini: {$currentStock}, permintaan pengurangan: ".abs((int) $adjustment),
                 'instance' => request()->fullUrl(),
-            ], Response::HTTP_UNPROCESSABLE_ENTITY, ['Content-Type' => 'application/problem+json']);
+                'stok_tersedia' => $currentStock,
+            ], Response::HTTP_CONFLICT, ['Content-Type' => 'application/problem+json']);
         }
-        $alasan    = $validated['alasan'] ?? ($perubahan < 0 ? 'penjualan' : 'restok');
 
         try {
-            $product = DB::transaction(function () use ($product, $perubahan, $alasan) {
-                $terkini = Product::whereKey($product->id)->lockForUpdate()->first();
+            $event = new StokDisesuaikan(
+                sku: $product->sku,
+                perubahan: $newStock - (int) $product->stock,
+                alasan: $alasan,
+                stokSesudah: $newStock,
+                harga: (int) $product->harga,
+            );
 
-                if ($terkini->stock + $perubahan < 0) {
-                    throw new \Exception('STOK_TIDAK_CUKUP');
-                }
+            DB::transaction(function () use ($product, $newStock, $validated, $event, $alasan) {
+                $product->update([
+                    'stock' => $newStock,
+                    'minimum_stock' => $validated['minimum_stock'] ?? $product->minimum_stock,
+                ]);
 
-                $terkini->increment('stock', $perubahan);
-                $terkini->refresh();
-
-                $event = new StokDisesuaikan(
-                    sku: $terkini->sku,
-                    perubahan: $perubahan,
-                    alasan: $alasan,
-                    stokSesudah: $terkini->stock,
-                    harga: $terkini->harga ?? 0,
-                );
-
+                // Outbox sisi tulis
                 Outbox::catat($event);
 
-                // Kirim ke RabbitMQ sekarang (best-effort, non-blocking). Outbox tetap
-                // jadi sumber kebenaran: jika broker down, pesan tidak hilang —
-                // outbox relayer (job) akan mencoba mengirim ulang pesan yang masih
-                // berstatus belum dikirim, sehingga pola outbox tetap aman.
+                // Publisher sisi baca
                 try {
-                    $publisher = app(RabbitPublisher::class);
-                    $publisher->publish(
+                    app(RabbitPublisher::class)->publish(
                         routingKey: "stok.{$alasan}",
                         data: $event->payload(),
                         messageId: $event->id,
                         type: 'StokDisesuaikan',
                     );
-                } catch (\Throwable $e) {
-                    Log::warning('Gagal mempublikasikan event ke RabbitMQ (outbox tetap tersimpan).', [
+                } catch (\Throwable) {
+                    Log::warning('Gagal mempublikasikan event penyesuaian stok ke RabbitMQ.', [
                         'event' => $event->id,
-                        'error' => $e->getMessage(),
+                        'routing_key' => "stok.{$alasan}",
                     ]);
                 }
-
-                return $terkini;
             });
-        } catch (\Exception $e) {
-            if ($e->getMessage() === 'STOK_TIDAK_CUKUP') {
-                return response()->json([
-                    'type'     => 'about:blank',
-                    'title'    => 'Conflict',
-                    'status'   => Response::HTTP_CONFLICT,
-                    'detail'   => 'Stock adjustment would result in negative stock.',
-                    'instance' => request()->fullUrl(),
-                ], Response::HTTP_CONFLICT, ['Content-Type' => 'application/problem+json']);
-            }
+        } catch (\Throwable $e) {
             throw $e;
         }
 
-        return response()->json($product);
+        return response()->json([
+            'status' => 'sukses',
+            'pesan' => 'Stok produk berhasil disesuaikan.',
+            'data' => $product->fresh(['category', 'unit']),
+        ]);
+    }
+
+    /**
+     * Daftar semua kategori.
+     */
+    public function categories(Request $request): JsonResponse
+    {
+        $categories = Category::query()
+            ->when($request->query('cari'), fn ($q) => $q->where('name', 'like', "%{$request->query('cari')}%"))
+            ->latest()
+            ->get();
+
+        return response()->json([
+            'status' => 'sukses',
+            'total_data' => $categories->count(),
+            'data' => $categories,
+        ]);
+    }
+
+    /**
+     * Tambah kategori baru.
+     */
+    public function storeCategory(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'name' => 'required|string|max:100|unique:categories,name',
+            'slug' => 'required|string|max:100|unique:categories,slug',
+            'description' => 'nullable|string',
+        ]);
+
+        $category = Category::create([
+            'name' => $validated['name'],
+            'slug' => $validated['slug'],
+            'description' => $validated['description'] ?? null,
+        ]);
+
+        return response()->json([
+            'status' => 'sukses',
+            'pesan' => 'Kategori berhasil ditambahkan.',
+            'data' => $category,
+        ], Response::HTTP_CREATED);
+    }
+
+    /**
+     * Daftar semua satuan.
+     */
+    public function units(Request $request): JsonResponse
+    {
+        $units = Unit::query()
+            ->when($request->query('cari'), fn ($q) => $q->where('name', 'like', "%{$request->query('cari')}%"))
+            ->latest()
+            ->get();
+
+        return response()->json([
+            'status' => 'sukses',
+            'total_data' => $units->count(),
+            'data' => $units,
+        ]);
+    }
+
+    /**
+     * Tambah satuan baru.
+     */
+    public function storeUnit(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'name' => 'required|string|max:50|unique:units,name',
+            'symbol' => 'required|string|max:10|unique:units,symbol',
+        ]);
+
+        $unit = Unit::create([
+            'name' => $validated['name'],
+            'symbol' => $validated['symbol'],
+        ]);
+
+        return response()->json([
+            'status' => 'sukses',
+            'pesan' => 'Satuan berhasil ditambahkan.',
+            'data' => $unit,
+        ], Response::HTTP_CREATED);
     }
 }

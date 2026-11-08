@@ -4,16 +4,20 @@ services:
             context: ./docker/8.5
             dockerfile: Dockerfile
             args:
-                WWWGROUP: '${WWWGROUP}'
-        image: sail-8.5/app
+                WWWGROUP: '1000'
+                PHP_EXTENSIONS: ''
+                MYSQL_CLIENT: mysql-client
+                NODE_VERSION: '24'
+        restart: unless-stopped
         extra_hosts:
             - 'host.docker.internal:host-gateway'
         ports:
             - '${APP_PORT:-80}:80'
             - '${VITE_PORT:-5173}:${VITE_PORT:-5173}'
         environment:
-            WWWUSER: '${WWWUSER}'
-            LARAVEL_SAIL: 1
+            WWWUSER: '1000'
+            WWWGROUP: '1000'
+            LARAVEL_SAIL: '1'
             XDEBUG_MODE: '${SAIL_XDEBUG_MODE:-off}'
             XDEBUG_CONFIG: '${SAIL_XDEBUG_CONFIG:-client_host=host.docker.internal}'
             IGNITION_LOCAL_SITES_PATH: '${PWD}'
@@ -22,20 +26,17 @@ services:
         networks:
             - sail
         depends_on:
-            - mysql
-            - rabbitmq
+            mysql:
+                condition: service_healthy
     mysql:
         image: 'mysql:8.4'
+        restart: unless-stopped
         ports:
             - '${FORWARD_DB_PORT:-3306}:3306'
         environment:
             MYSQL_ROOT_PASSWORD: '${DB_PASSWORD}'
             MYSQL_ROOT_HOST: '%'
             MYSQL_DATABASE: '${DB_DATABASE}'
-            MYSQL_USER: '${DB_USERNAME}'
-            MYSQL_PASSWORD: '${DB_PASSWORD}'
-            MYSQL_ALLOW_EMPTY_PASSWORD: 1
-            MYSQL_EXTRA_OPTIONS: '${MYSQL_EXTRA_OPTIONS:-}'
         volumes:
             - 'sail-mysql:/var/lib/mysql'
             - './docker/mysql/create-testing-database.sh:/docker-entrypoint-initdb.d/10-create-testing-database.sh'
@@ -43,20 +44,22 @@ services:
             - sail
         healthcheck:
             test:
-                - CMD
-                - mysqladmin
-                - ping
-                - '-p${DB_PASSWORD}'
-            retries: 3
+                - CMD-SHELL
+                - 'mysqladmin ping -h 127.0.0.1 -uroot -p"$${MYSQL_ROOT_PASSWORD}" --silent'
+            interval: 10s
             timeout: 5s
+            retries: 10
+            start_period: 30s
     rabbitmq:
         image: 'rabbitmq:4.0-management-alpine'
+        restart: unless-stopped
         ports:
             - '${FORWARD_RABBITMQ_PORT:-5672}:5672'
             - '${FORWARD_RABBITMQ_MGMT_PORT:-15672}:15672'
         environment:
-            RABBITMQ_DEFAULT_USER: '${RABBITMQ_USER:-guest}'
-            RABBITMQ_DEFAULT_PASS: '${RABBITMQ_PASSWORD:-guest}'
+            RABBITMQ_DEFAULT_USER: '${RABBITMQ_USER:-warung}'
+            RABBITMQ_DEFAULT_PASS: '${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in .env}'
+            RABBITMQ_DEFAULT_VHOST: /
         volumes:
             - 'sail-rabbitmq:/var/lib/rabbitmq'
         networks:
@@ -69,7 +72,108 @@ services:
                 - ping
             interval: 10s
             timeout: 5s
-            retries: 5
+            retries: 10
+            start_period: 30s
+    queue-worker:
+        build:
+            context: ./docker/8.5
+            dockerfile: Dockerfile
+            args:
+                WWWGROUP: '1000'
+                PHP_EXTENSIONS: ''
+                MYSQL_CLIENT: mysql-client
+                NODE_VERSION: '24'
+        restart: unless-stopped
+        working_dir: /var/www/html
+        command: 'php artisan queue:work --sleep=3 --tries=3 --timeout=90'
+        environment:
+            WWWUSER: '1000'
+            WWWGROUP: '1000'
+            LARAVEL_SAIL: '1'
+            SUPERVISOR_PHP_USER: root
+        volumes:
+            - '.:/var/www/html'
+        networks:
+            - sail
+        depends_on:
+            mysql:
+                condition: service_healthy
+            rabbitmq:
+                condition: service_healthy
+    order-ingestion:
+        build:
+            context: ./docker/8.5
+            dockerfile: Dockerfile
+            args:
+                WWWGROUP: '1000'
+                PHP_EXTENSIONS: ''
+                MYSQL_CLIENT: mysql-client
+                NODE_VERSION: '24'
+        restart: unless-stopped
+        working_dir: /var/www/html
+        command: 'php -S 0.0.0.0:8080 -t public'
+        ports:
+            - '8081:8080'
+        environment:
+            WWWUSER: '1000'
+            WWWGROUP: '1000'
+            LARAVEL_SAIL: '1'
+            XDEBUG_MODE: '${SAIL_XDEBUG_MODE:-off}'
+            XDEBUG_CONFIG: '${SAIL_XDEBUG_CONFIG:-client_host=host.docker.internal}'
+            IGNITION_LOCAL_SITES_PATH: '${PWD}'
+            DB_CONNECTION: mysql
+            DB_HOST: mysql
+            DB_PORT: 3306
+            DB_DATABASE: warung
+            DB_USERNAME: root
+            DB_PASSWORD: secret
+        volumes:
+            - '.:/var/www/html'
+        networks:
+            - sail
+        depends_on:
+            rabbitmq:
+                condition: service_healthy
+    transaction-consumer:
+        build:
+            context: ./docker/8.5
+            dockerfile: Dockerfile
+            args:
+                WWWGROUP: '1000'
+                PHP_EXTENSIONS: ''
+                MYSQL_CLIENT: mysql-client
+                NODE_VERSION: '24'
+        restart: unless-stopped
+        working_dir: /var/www/html
+        command: 'php artisan transactions:consume'
+        environment:
+            WWWUSER: '1000'
+            WWWGROUP: '1000'
+            LARAVEL_SAIL: '1'
+            XDEBUG_MODE: '${SAIL_XDEBUG_MODE:-off}'
+            XDEBUG_CONFIG: '${SAIL_XDEBUG_CONFIG:-client_host=host.docker.internal}'
+            IGNITION_LOCAL_SITES_PATH: '${PWD}'
+            SUPERVISOR_PHP_USER: root
+        volumes:
+            - '.:/var/www/html'
+        networks:
+            - sail
+        depends_on:
+            mysql:
+                condition: service_healthy
+            rabbitmq:
+                condition: service_healthy
+    swagger:
+        image: 'swaggerapi/swagger-ui:latest'
+        restart: unless-stopped
+        ports:
+            - '8080:8080'
+        environment:
+            SWAGGER_JSON: /swagger/openapi.yaml
+        volumes:
+            - './openapi.yaml:/swagger/openapi.yaml:ro'
+        networks:
+            - sail
 networks:
     sail:
         driver: bridge

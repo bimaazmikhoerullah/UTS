@@ -58,8 +58,6 @@ RUN apt-get update && apt-get upgrade -y \
         php8.4-imagick \
         php8.4-xdebug \
     && curl -sLS https://getcomposer.org/installer | php -- --install-dir=/usr/bin/ --filename=composer \
-    && COMPOSER_HOME=/usr/local/share/composer composer global require cpx/cpx:^2.0 \
-    && ln -s /usr/local/share/composer/vendor/bin/cpx /usr/local/bin/cpx \
     && curl -fsSL https://deb.nodesource.com/setup_$NODE_VERSION.x | bash - \
     && apt-get install -y nodejs \
     && npm install -g npm pnpm bun corepack \

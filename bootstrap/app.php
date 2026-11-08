@@ -1,13 +1,14 @@
 <?php
 
-use App\Http\Middleware\HandleAppearance;
+use App\Http\Middleware\FormatJsonResponse;
 use App\Http\Middleware\HandleInertiaRequests;
 use App\Http\Middleware\SetTeamUrlDefaults;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Configuration\Exceptions;
 use Illuminate\Foundation\Configuration\Middleware;
-use Illuminate\Http\Middleware\AddLinkHeadersForPreloadedAssets;
 use Illuminate\Http\Request;
+use Illuminate\Validation\ValidationException;
+use Symfony\Component\HttpKernel\Exception\NotFoundHttpException;
 
 return Application::configure(basePath: dirname(__DIR__))
     ->withRouting(
@@ -20,13 +21,11 @@ return Application::configure(basePath: dirname(__DIR__))
         $middleware->encryptCookies(except: ['appearance', 'sidebar_state']);
 
         $middleware->api(append: [
-            \App\Http\Middleware\FormatJsonResponse::class,
+            FormatJsonResponse::class,
         ]);
 
         $middleware->web(append: [
-            HandleAppearance::class,
             HandleInertiaRequests::class,
-            AddLinkHeadersForPreloadedAssets::class,
             SetTeamUrlDefaults::class,
         ]);
     })
@@ -35,7 +34,7 @@ return Application::configure(basePath: dirname(__DIR__))
             fn (Request $request) => $request->is('api') || $request->is('api/*') || $request->expectsJson(),
         );
 
-        $exceptions->render(function (\Symfony\Component\HttpKernel\Exception\NotFoundHttpException $e, Request $request) {
+        $exceptions->render(function (NotFoundHttpException $e, Request $request) {
             if ($request->is('api') || $request->is('api/*') || $request->expectsJson()) {
                 return response()->json([
                     'type' => 'about:blank',
@@ -47,7 +46,7 @@ return Application::configure(basePath: dirname(__DIR__))
             }
         });
 
-        $exceptions->render(function (\Illuminate\Validation\ValidationException $e, Request $request) {
+        $exceptions->render(function (ValidationException $e, Request $request) {
             if ($request->is('api') || $request->is('api/*') || $request->expectsJson()) {
                 $invalidParams = [];
                 foreach ($e->errors() as $field => $messages) {
